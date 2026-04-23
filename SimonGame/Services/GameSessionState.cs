@@ -9,7 +9,8 @@ public enum GameColorMode
 public enum GameType
 {
     Normal = 0,
-    Hard = 1
+    Medium = 1,
+    Hard = 2
 }
 
 public readonly record struct MonoColorOption(string Label, int Hue);

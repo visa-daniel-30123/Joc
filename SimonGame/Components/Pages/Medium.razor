@@ -1,0 +1,688 @@
+@page "/medium"
+@rendermode InteractiveServer
+@implements IDisposable
+@using SimonGame.Services
+@using System.Globalization
+@inject GameSessionState GameState
+
+<PageTitle>FlashFocus - Medium</PageTitle>
+
+<div class="simon-page">
+    <div class="simon-shell">
+        <div class="simon-top-bar">
+            <button class="simon-start-btn simon-start-btn-top" @onclick="StartNewGame">
+                Start joc medium
+            </button>
+            <div class="simon-hard-variant-switch">
+                <span class="simon-hard-variant-label">Varianta medium:</span>
+                @foreach (var variant in MediumVariants)
+                {
+                    <button class="@GetMediumVariantButtonClass(variant)" @onclick="() => SetMediumVariant(variant)">
+                        @GetMediumVariantLabel(variant)
+                    </button>
+                }
+            </div>
+        </div>
+
+        <div class="simon-status-panel">
+            <p class="simon-status-message">@statusMessage</p>
+            <div class="simon-status-cards">
+                <p class="simon-phase-pill @GetPhaseClass()">Faza: <strong>@GetPhaseLabel()</strong></p>
+                <p class="simon-level-pill">Scor medium baza: <strong>@score</strong></p>
+                <p class="simon-speed-pill">Bonus: <strong>@bonusTotal.ToString("0.00", CultureInfo.InvariantCulture)</strong></p>
+                <p class="simon-level-pill">Total: <strong>@GetTotalScore().ToString("0.00", CultureInfo.InvariantCulture)</strong></p>
+                <p class="simon-speed-pill">Viteza: <strong>@GetHighlightDurationMs() ms</strong></p>
+                <p class="simon-speed-pill">Mod: <strong>@($"{gridSize}x{gridSize}")</strong></p>
+            </div>
+        </div>
+
+        <div class="simon-grid-wrapper">
+            <div class="simon-grid" style="@GetGridStyle()">
+                @for (var i = 0; i < TotalButtons; i++)
+                {
+                    var buttonIndex = i;
+                    <button class="@GetCardClass(buttonIndex)"
+                            style="@GetCardStyle(buttonIndex)"
+                            disabled="@(!canPlayerClick || isPlayingSequence)"
+                            @onclick="() => OnPlayerClick(buttonIndex)">
+                    </button>
+                }
+            </div>
+        </div>
+
+    </div>
+</div>
+
+@if (showIntroMessage)
+{
+    <div class="simon-overlay" role="dialog" aria-modal="true" aria-label="Instructiuni joc medium">
+        <div class="simon-overlay-content simon-intro-content">
+            <h2>Instructiuni Joc medium</h2>
+            <p>1. Apasa <strong>Start joc medium</strong>.</p>
+            <p>2. Se afiseaza o secventa de butoane.</p>
+            <p>3. Apasa butoanele in <strong>aceeasi ordine</strong>.</p>
+            <p>4. La fiecare runda secventa devine mai lunga.</p>
+            <p>5. <strong>Atentie!</strong> La fiecare 3 runde, ordinea se INVERSEAZA!</p>
+            <p>6. Daca gresesti, secventa corecta e redata si jocul se reseteaza.</p>
+            <button class="simon-start-btn simon-intro-close-btn" @onclick="DismissIntroMessage">Am inteles</button>
+        </div>
+    </div>
+}
+
+@if (showCenterMessage)
+{
+    <div class="simon-overlay" role="alert" aria-live="assertive">
+        <div class="simon-overlay-content">
+            <p class="simon-center-message-text">@centerMessage</p>
+            @if (showCenterActionButton)
+            {
+                <div class="simon-center-actions">
+                    <button class="simon-start-btn simon-center-action-btn" @onclick="OnCenterActionClick">
+                        Incepe jocul
+                    </button>
+                    <button class="simon-secondary-btn simon-center-action-btn" @onclick="OnCenterExitClick">
+                        Iesi
+                    </button>
+                </div>
+            }
+        </div>
+    </div>
+}
+
+@if (showRecordCelebration)
+{
+    <div class="simon-overlay" role="alert" aria-live="assertive">
+        <div class="simon-overlay-content simon-record-overlay">
+            <div class="bomb-wrap" aria-hidden="true">
+                <div class="bomb-body"></div>
+                <div class="bomb-fuse"></div>
+                <div class="bomb-spark"></div>
+                <div class="bomb-ring bomb-ring-1"></div>
+                <div class="bomb-ring bomb-ring-2"></div>
+                <div class="bomb-ring bomb-ring-3"></div>
+            </div>
+            <p class="simon-record-title">Felicitari, ai batut recordul!</p>
+        </div>
+    </div>
+}
+
+@code {
+    private enum MediumVariant
+    {
+        CumulativeOrder = 0,
+        FreshRandomEachLevel = 1
+    }
+
+    private readonly Random random = new();
+    private readonly List<int> sequence = [];
+    private readonly List<int> playerInputs = [];
+    private const int InitialHighlightDurationMs = 1200;
+    private const int MinimumHighlightDurationMs = 200;
+
+    private int gridSize = 4;
+    private GameColorMode colorMode = GameColorMode.Random;
+    private int monoHue = 212;
+    private int? highlightedButton;
+    private int? selectedButton;
+    private int score;
+    private double bonusTotal;
+    private DateTimeOffset runStartedAt = DateTimeOffset.UtcNow;
+    private DateTimeOffset roundInputStartedAt = DateTimeOffset.UtcNow;
+    private double runRoundAverageTotalMs;
+    private int runRoundAverageCount;
+    private int gameSessionId;
+    private bool isPlayingSequence;
+    private bool canPlayerClick;
+    private string statusMessage = "Apasa Start joc medium pentru a incepe.";
+    private bool showIntroMessage = true;
+    private bool showCenterMessage;
+    private bool showCenterActionButton;
+    private bool showRecordCelebration;
+    private string centerMessage = string.Empty;
+    private TaskCompletionSource<bool>? centerActionCompletion;
+    private MediumVariant mediumVariant = MediumVariant.CumulativeOrder;
+    private int runStartingHighScore;
+    private bool isReversed;
+    private int TotalButtons => gridSize * gridSize;
+    private static readonly MediumVariant[] MediumVariants = [MediumVariant.CumulativeOrder, MediumVariant.FreshRandomEachLevel];
+
+    protected override void OnInitialized()
+    {
+        GameState.SetActiveGameType(GameType.Medium);
+        gridSize = GameState.GridSize;
+        colorMode = GameState.ColorMode;
+        monoHue = GameState.MonoHue;
+        GameState.Changed += OnGameStateChanged;
+    }
+
+    public void Dispose()
+    {
+        GameState.Changed -= OnGameStateChanged;
+    }
+
+    private async Task StartNewGame()
+    {
+        var sessionId = BeginNewSession();
+        score = 0;
+        bonusTotal = 0;
+        runStartingHighScore = GameState.HighScore;
+        runStartedAt = DateTimeOffset.UtcNow;
+        runRoundAverageTotalMs = 0;
+        runRoundAverageCount = 0;
+        sequence.Clear();
+        playerInputs.Clear();
+        statusMessage = $"Pregateste-te! Joc medium pe grila {gridSize}x{gridSize}.";
+        canPlayerClick = false;
+        highlightedButton = null;
+        selectedButton = null;
+        showCenterMessage = false;
+        showCenterActionButton = false;
+        showRecordCelebration = false;
+        centerMessage = string.Empty;
+        centerActionCompletion?.TrySetCanceled();
+        centerActionCompletion = null;
+        await StartNextRound(sessionId, true);
+    }
+
+    private async Task StartNextRound(int sessionId, bool isFirstRound = false)
+    {
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        var targetLength = score + 1;
+        if (mediumVariant == MediumVariant.CumulativeOrder)
+        {
+            sequence.Add(random.Next(0, TotalButtons));
+        }
+        else
+        {
+            sequence.Clear();
+            for (var i = 0; i < targetLength; i++)
+            {
+                sequence.Add(random.Next(0, TotalButtons));
+            }
+        }
+
+        playerInputs.Clear();
+        canPlayerClick = false;
+        
+        isReversed = (score + 1) % 3 == 0;
+        
+        statusMessage = mediumVariant == MediumVariant.CumulativeOrder
+            ? (isFirstRound
+                ? "Prima runda medium: retine secventa."
+                : (isReversed
+                    ? "Runda noua medium: ORDINEA ESTE INVERSATA!"
+                    : "Runda noua medium: secventa s-a lungit."))
+            : (isFirstRound
+                ? "Prima runda medium random: retine secventa."
+                : (isReversed
+                    ? "Runda noua medium random: ORDINEA ESTE INVERSATA!"
+                    : "Runda noua medium random: secventa e noua."));
+
+        await PlaySequence(sessionId);
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        statusMessage = isReversed 
+            ? "Randul tau: reproduce ordinea INVERSATA!" 
+            : "Randul tau: reproduce ordinea.";
+        canPlayerClick = true;
+        roundInputStartedAt = DateTimeOffset.UtcNow;
+    }
+
+    private async Task PlaySequence(int sessionId)
+    {
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        var highlightDurationMs = GetHighlightDurationMs();
+        isPlayingSequence = true;
+
+        var sequenceToPlay = isReversed ? sequence.ToArray().Reverse().ToArray() : sequence.ToArray();
+
+        foreach (var buttonIndex in sequenceToPlay)
+        {
+            if (IsStaleSession(sessionId))
+            {
+                highlightedButton = null;
+                isPlayingSequence = false;
+                return;
+            }
+
+            highlightedButton = buttonIndex;
+            StateHasChanged();
+            await Task.Delay(highlightDurationMs);
+
+            if (IsStaleSession(sessionId))
+            {
+                highlightedButton = null;
+                isPlayingSequence = false;
+                return;
+            }
+
+            highlightedButton = null;
+            StateHasChanged();
+            await Task.Delay(200);
+        }
+
+        isPlayingSequence = false;
+    }
+
+    private async Task OnPlayerClick(int buttonIndex)
+    {
+        var sessionId = gameSessionId;
+        if (!canPlayerClick || IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        selectedButton = buttonIndex;
+        _ = ClearSelectedButtonAsync(buttonIndex, sessionId);
+
+        playerInputs.Add(buttonIndex);
+        var roundNumber = score + 1;
+        var elapsedMs = GetDurationMs(runStartedAt);
+        var roundAverageMs = GetRoundAverageMs();
+        var averageForBonusMs = (runRoundAverageTotalMs + roundAverageMs) / (runRoundAverageCount + 1);
+        var speedMultiplier = GetSpeedMultiplier(averageForBonusMs);
+        var expectedButton = isReversed 
+            ? sequence[sequence.Count - playerInputs.Count] 
+            : sequence[playerInputs.Count - 1];
+
+        if (buttonIndex != expectedButton)
+        {
+            var reachedScore = score;
+            statusMessage = $"Ai gresit ordinea. Scor medium final: {reachedScore} + bonus {bonusTotal:0.00} = {GetTotalScore():0.00}.";
+            canPlayerClick = false;
+            GameState.AddStat(new GameStatEntry(
+                DateTimeOffset.UtcNow,
+                GameType.Medium,
+                $"{gridSize}x{gridSize} {mediumVariant}",
+                roundNumber,
+                false,
+                (int)Math.Round(averageForBonusMs, MidpointRounding.AwayFromZero),
+                elapsedMs,
+                GetTotalScoreRounded()));
+            runRoundAverageTotalMs += roundAverageMs;
+            runRoundAverageCount++;
+
+            await ShowCenterMessageAsync("Ai gresit ordinea! Iti arat secventa corecta.", 1300, sessionId);
+            if (IsStaleSession(sessionId))
+            {
+                return;
+            }
+
+            statusMessage = "Secventa corecta este redata acum.";
+            await PlaySequence(sessionId);
+            if (IsStaleSession(sessionId))
+            {
+                return;
+            }
+
+            if (runStartingHighScore > 0 && GetTotalScoreRounded() > runStartingHighScore)
+            {
+                await ShowRecordCelebrationAsync(sessionId);
+                if (IsStaleSession(sessionId))
+                {
+                    return;
+                }
+            }
+
+            var shouldRestart = await WaitForCenterActionAsync("Apasa butonul ca sa inceapa jocul medium.", sessionId);
+            if (IsStaleSession(sessionId))
+            {
+                return;
+            }
+
+            if (shouldRestart)
+            {
+                await StartNewGame();
+            }
+            else
+            {
+                statusMessage = "Joc medium oprit. Apasa Start joc medium cand vrei sa continui.";
+            }
+            return;
+        }
+
+        if (playerInputs.Count == sequence.Count)
+        {
+            var roundBonus = (roundNumber / 10.0) * speedMultiplier;
+            score++;
+            bonusTotal += roundBonus;
+            runRoundAverageTotalMs += roundAverageMs;
+            runRoundAverageCount++;
+            GameState.RegisterScore(GetTotalScoreRounded(), GameType.Medium);
+            statusMessage = $"Corect! Bonus runda +{roundBonus:0.00} (x{speedMultiplier}, medie {averageForBonusMs / 1000.0:0.00}s, cumulat: {bonusTotal:0.00}).";
+            canPlayerClick = false;
+            await Task.Delay(650);
+
+            if (IsStaleSession(sessionId))
+            {
+                return;
+            }
+
+            await StartNextRound(sessionId);
+        }
+    }
+
+    private string GetCardClass(int buttonIndex)
+    {
+        var active = highlightedButton == buttonIndex ? " active" : string.Empty;
+        var selected = selectedButton == buttonIndex ? " selected" : string.Empty;
+        return $"simon-card simon-{buttonIndex}{active}{selected}";
+    }
+
+    private string GetCardStyle(int buttonIndex)
+    {
+        if (colorMode == GameColorMode.Mono)
+        {
+            var variation = (buttonIndex % 9) - 4;
+            var saturation = 58 + variation;
+            var topLightness = 57 + variation;
+            var bottomLightness = 47 + variation;
+            return $"background: linear-gradient(145deg, hsl({monoHue} {saturation}% {topLightness}%) 0%, hsl({monoHue} {Math.Max(45, saturation - 6)}% {bottomLightness}%) 100%);";
+        }
+
+        var hue = (buttonIndex * 360 / TotalButtons) % 360;
+        return $"background-color: hsl({hue} 72% 52%);";
+    }
+
+    private string GetGridStyle()
+    {
+        return $"grid-template-columns: repeat({gridSize}, var(--simon-cell-size)); --simon-cell-size: {GetCellSizePx()}px;";
+    }
+
+    private async Task ClearSelectedButtonAsync(int buttonIndex, int sessionId)
+    {
+        await InvokeAsync(StateHasChanged);
+        await Task.Delay(200);
+
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        if (selectedButton == buttonIndex)
+        {
+            selectedButton = null;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private void DismissIntroMessage()
+    {
+        showIntroMessage = false;
+    }
+
+    private async Task ShowCenterMessageAsync(string message, int durationMs, int sessionId)
+    {
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        centerMessage = message;
+        showCenterMessage = true;
+        showCenterActionButton = false;
+        await InvokeAsync(StateHasChanged);
+        await Task.Delay(durationMs);
+
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        showCenterMessage = false;
+        showCenterActionButton = false;
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task ShowRecordCelebrationAsync(int sessionId)
+    {
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        showRecordCelebration = true;
+        await InvokeAsync(StateHasChanged);
+        await Task.Delay(8000);
+
+        if (IsStaleSession(sessionId))
+        {
+            return;
+        }
+
+        showRecordCelebration = false;
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private int BeginNewSession()
+    {
+        centerActionCompletion?.TrySetCanceled();
+        centerActionCompletion = null;
+        gameSessionId++;
+        return gameSessionId;
+    }
+
+    private bool IsStaleSession(int sessionId)
+    {
+        return sessionId != gameSessionId;
+    }
+
+    private int GetHighlightDurationMs()
+    {
+        var speedSteps = Math.Max(0, score + 2) / 5;
+        var duration = InitialHighlightDurationMs - (speedSteps * 40);
+        return Math.Max(MinimumHighlightDurationMs, duration);
+    }
+
+    private int GetCellSizePx()
+    {
+        return gridSize switch
+        {
+            4 => 86,
+            5 => 72,
+            6 => 60,
+            _ => 86
+        };
+    }
+
+    private async Task<bool> WaitForCenterActionAsync(string message, int sessionId)
+    {
+        if (IsStaleSession(sessionId))
+        {
+            return false;
+        }
+
+        centerActionCompletion?.TrySetCanceled();
+        centerActionCompletion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        centerMessage = message;
+        showCenterMessage = true;
+        showCenterActionButton = true;
+        await InvokeAsync(StateHasChanged);
+
+        try
+        {
+            var accepted = await centerActionCompletion.Task;
+
+            if (IsStaleSession(sessionId))
+            {
+                return false;
+            }
+
+            showCenterMessage = false;
+            showCenterActionButton = false;
+            centerActionCompletion = null;
+            await InvokeAsync(StateHasChanged);
+            return accepted;
+        }
+        catch (TaskCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private void OnCenterActionClick()
+    {
+        centerActionCompletion?.TrySetResult(true);
+    }
+
+    private void OnCenterExitClick()
+    {
+        centerActionCompletion?.TrySetResult(false);
+    }
+
+    private void OnGameStateChanged()
+    {
+        var selectedGridSize = GameState.GridSize;
+        var selectedColorMode = GameState.ColorMode;
+        var selectedMonoHue = GameState.MonoHue;
+
+        if (selectedGridSize != gridSize || selectedColorMode != colorMode || selectedMonoHue != monoHue)
+        {
+            gridSize = selectedGridSize;
+            colorMode = selectedColorMode;
+            monoHue = selectedMonoHue;
+            _ = InvokeAsync(ResetForSelectedOptionsAsync);
+        }
+    }
+
+    private Task ResetForSelectedOptionsAsync()
+    {
+        BeginNewSession();
+        score = 0;
+        bonusTotal = 0;
+        runRoundAverageTotalMs = 0;
+        runRoundAverageCount = 0;
+        sequence.Clear();
+        playerInputs.Clear();
+        highlightedButton = null;
+        selectedButton = null;
+        canPlayerClick = false;
+        isPlayingSequence = false;
+        showCenterMessage = false;
+        showCenterActionButton = false;
+        showRecordCelebration = false;
+        centerMessage = string.Empty;
+        statusMessage = colorMode == GameColorMode.Mono
+            ? $"Setari medium actualizate ({gridSize}x{gridSize}, Mono). Apasa Start joc medium."
+            : $"Setari medium actualizate ({gridSize}x{gridSize}, Random). Apasa Start joc medium.";
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    private string GetMediumVariantButtonClass(MediumVariant variant)
+    {
+        return variant == mediumVariant ? "simon-hard-variant-btn active" : "simon-hard-variant-btn";
+    }
+
+    private static string GetMediumVariantLabel(MediumVariant variant)
+    {
+        return variant == MediumVariant.CumulativeOrder ? "Cumulativ" : "Random per nivel";
+    }
+
+    private Task SetMediumVariant(MediumVariant variant)
+    {
+        if (variant == mediumVariant)
+        {
+            return Task.CompletedTask;
+        }
+
+        mediumVariant = variant;
+        BeginNewSession();
+        score = 0;
+        bonusTotal = 0;
+        runRoundAverageTotalMs = 0;
+        runRoundAverageCount = 0;
+        sequence.Clear();
+        playerInputs.Clear();
+        highlightedButton = null;
+        selectedButton = null;
+        canPlayerClick = false;
+        isPlayingSequence = false;
+        showCenterMessage = false;
+        showCenterActionButton = false;
+        centerMessage = string.Empty;
+        statusMessage = variant == MediumVariant.CumulativeOrder
+            ? "Varianta medium: Cumulativ. Apasa Start joc medium."
+            : "Varianta medium: Random per nivel. Apasa Start joc medium.";
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    private string GetPhaseLabel()
+    {
+        if (isPlayingSequence)
+        {
+            return "Priveste";
+        }
+
+        if (canPlayerClick)
+        {
+            return "Reproduce";
+        }
+
+        return "Pauza";
+    }
+
+    private string GetPhaseClass()
+    {
+        return isPlayingSequence ? "watch" : canPlayerClick ? "input" : "pause";
+    }
+
+    private double GetTotalScore()
+    {
+        return score + bonusTotal;
+    }
+
+    private int GetTotalScoreRounded()
+    {
+        return (int)Math.Round(GetTotalScore(), MidpointRounding.AwayFromZero);
+    }
+
+    private static int GetDurationMs(DateTimeOffset from)
+    {
+        return (int)Math.Max(0, (DateTimeOffset.UtcNow - from).TotalMilliseconds);
+    }
+
+    private int GetRoundAverageMs()
+    {
+        var elapsedMs = GetDurationMs(roundInputStartedAt);
+        var buttonsShown = Math.Max(1, sequence.Count);
+        return (int)Math.Round(elapsedMs / (double)buttonsShown, MidpointRounding.AwayFromZero);
+    }
+
+    private static int GetSpeedMultiplier(double averageResponseMs)
+    {
+        if (averageResponseMs < 300)
+        {
+            return 5;
+        }
+
+        if (averageResponseMs < 450)
+        {
+            return 4;
+        }
+
+        if (averageResponseMs < 700)
+        {
+            return 3;
+        }
+
+        if (averageResponseMs < 1500)
+        {
+            return 2;
+        }
+
+        return 1;
+    }
+}
